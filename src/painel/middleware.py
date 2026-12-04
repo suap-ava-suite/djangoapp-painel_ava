@@ -89,7 +89,8 @@ class AuthMobileUserMiddleware:
             if not user:
                 return JsonResponse({"error": {"message": "Usuário não encontrado", "code": 404}}, status=404)
 
-            auth.login(request, user)
+            # Usuário vem do banco, não de authenticate(): com vários backends o Django exige informar qual.
+            auth.login(request, user, backend="django.contrib.auth.backends.ModelBackend")
             response = self.get_response(request)
             auth.logout(request)
             return response

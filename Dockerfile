@@ -5,8 +5,10 @@ ARG BASEIMAGE=6.0.8.50
 ########################################################################
 FROM ctezlifrn/avaintegrationbase:$BASEIMAGE AS base
 
+# django-suap-auth 1.8.17: a base fixa 1.8.16; remover quando o metapackage subir (issue #139)
 RUN uv pip install --system \
-        django-compressor django-sass-processor 'prometheus-client>=0.22,<1'
+        django-compressor django-sass-processor 'prometheus-client>=0.22,<1' \
+        'django-suap-auth==1.8.17'
 
 
 #########################

@@ -149,7 +149,8 @@ jobs:
         run: |
           if ! command -v sentry-cli >/dev/null 2>&1; then
             export PATH="$RUNNER_TEMP:$PATH"
-            curl -sL https://sentry.io/get-cli/ | INSTALL_DIR="$RUNNER_TEMP" sh
+            # Fixa a 2.x: a v4 do instalador troca o comando sentry-cli por sentry
+            curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION=2.58.6 INSTALL_DIR="$RUNNER_TEMP" sh
           fi
           sentry-cli releases new "${{ github.ref_name }}"
           sentry-cli releases set-commits "${{ github.ref_name }}" --local --ignore-missing

@@ -24,7 +24,6 @@ from painel.models import Ambiente, Curso
 
 logger = logging.getLogger(__name__)
 
-MENSAGEM_FALHA_MOODLE = "Falha de comunicação com o Moodle"
 MOODLE_USUARIO_NAO_ENCONTRADO = "Usuário não encontrado."
 
 HTTP_CONNECTION_RETRIES = 1
@@ -324,14 +323,12 @@ def _usuario_nao_encontrado(exc: HTTPException) -> bool:
 
 
 def _registrar_falha_moodle(ava: Ambiente, service: str, url: str, exc: Exception) -> None:
-    """Falha transitória/de resposta do Moodle: warning e uma única issue no Sentry (fingerprint fixo)."""
+    """Falha transitória/de resposta do Moodle: só log em warning (não vira evento no Sentry com event_level=ERROR).
+
+    Monitorada via métricas Prometheus (`painel_moodle_operations_total` / `painel_http_client_requests_total`),
+    eliminando o ruído da issue AVA-PAINEL-1B2 (mesmo padrão da #116).
+    """
     logger.warning(f"⚠️ Falha ao acessar o Moodle '{ava.nome}' em {url}: {type(exc).__name__}: {exc}")
-    with sentry_sdk.new_scope() as scope:
-        scope.fingerprint = ["moodle-falha-de-comunicacao"]
-        scope.set_context(
-            "moodle", {"ambiente": ava.nome, "servico": service, "url": url, "erro": f"{type(exc).__name__}: {exc}"}
-        )
-        sentry_sdk.capture_message(MENSAGEM_FALHA_MOODLE, level="warning")
 
 
 def get_diarios(

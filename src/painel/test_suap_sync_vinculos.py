@@ -1,15 +1,18 @@
 import contextvars
+from contextlib import ExitStack
 
 import pytest
+from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.db import connection
+from django.db.models.signals import post_save
 from django.test import RequestFactory
 from django.test.utils import CaptureQueriesContext
 from django_suap_auth.profile import backends
 from django_suap_auth.profile.mappers import ProfileModelUserMapper
-from django_suap_auth.profile.models import Vinculo
+from django_suap_auth.profile.models import Perfil, Vinculo
 
-from painel.suap_sync import _VINCULOS_BUFFER, install_bulk_vinculos_sync
+from painel.suap_sync import _SYNC_STATE, _SyncState, install_bulk_vinculos_sync
 
 
 def _vinculo_insert_queries(captured_queries):
@@ -64,16 +67,20 @@ def test_painel_config_ready_installs_patch_and_is_idempotent(monkeypatch):
     from django_suap_auth.profile import mappers
 
     assert getattr(backends.sync_suap_profile, "_painel_bulk_vinculos", False) is True
-    assert getattr(Vinculo.objects.create, "_painel_bulk_vinculos", False) is True
+    assert getattr(backends.Vinculo, "_painel_bulk_vinculos", False) is True
+    assert getattr(backends.Perfil, "_painel_bulk_vinculos", False) is True
+    assert getattr(Vinculo.objects.create, "_painel_bulk_vinculos", False) is False
 
     sync_fn = backends.sync_suap_profile
-    create_fn = Vinculo.objects.create
+    vinculo_proxy = backends.Vinculo
+    perfil_proxy = backends.Perfil
 
     install_bulk_vinculos_sync()
     install_bulk_vinculos_sync()
 
     assert backends.sync_suap_profile is sync_fn
-    assert Vinculo.objects.create is create_fn
+    assert backends.Vinculo is vinculo_proxy
+    assert backends.Perfil is perfil_proxy
     assert mappers.sync_suap_profile is sync_fn
 
     monkeypatch.setattr(mappers, "sync_suap_profile", sync_fn.__wrapped__)
@@ -92,7 +99,7 @@ def test_sync_suap_profile_batches_10_vinculos_in_single_insert(db):
 
     assert len(_vinculo_insert_queries(ctx.captured_queries)) == 1
     _assert_vinculos_match(user, items)
-    assert _VINCULOS_BUFFER.get() is None
+    assert _SYNC_STATE.get() is None
 
 
 def test_suap_profile_auth_backend_create_and_update_use_single_insert(db):
@@ -210,7 +217,7 @@ def test_sync_suap_profile_empty_vinculos_and_empty_or_none_raw_info(db):
 
     unsaved_user = User(username="nao_salvo")
     assert backends.sync_suap_profile(unsaved_user, None) is None
-    assert _VINCULOS_BUFFER.get() is None
+    assert _SYNC_STATE.get() is None
 
 
 def test_vinculo_create_outside_sync_and_context_isolation(db):
@@ -225,34 +232,59 @@ def test_vinculo_create_outside_sync_and_context_isolation(db):
     assert created.pk is not None
     assert Vinculo.objects.filter(pk=created.pk).exists()
 
-    buffer = []
-    token = _VINCULOS_BUFFER.set((user.pk, buffer))
-    try:
-        with CaptureQueriesContext(connection) as ctx_other:
-            other_created = Vinculo.objects.create(
-                user=other_user, identificador="OUTRO-1", tipo="Aluno", campus="ZN", ativo=True
-            )
-        assert len(_vinculo_insert_queries(ctx_other.captured_queries)) == 1
-        assert other_created.pk is not None
-        assert buffer == []
+    with ExitStack() as stack:
+        state = _SyncState(user_pk=user.pk, stack=stack, buffer=[])
+        token = _SYNC_STATE.set(state)
+        try:
+            with CaptureQueriesContext(connection) as ctx_model_direct:
+                direct_during_sync = Vinculo.objects.create(
+                    user=user, identificador="DIRETO-SYNC", tipo="Servidor", campus="ZL", ativo=True
+                )
+            assert len(_vinculo_insert_queries(ctx_model_direct.captured_queries)) == 1
+            assert direct_during_sync.pk is not None
+            assert state.buffer == []
 
-        with CaptureQueriesContext(connection) as ctx_buffered:
-            buffered = Vinculo.objects.create(
-                user_id=user.pk, identificador="BUF-1", tipo="Servidor", campus="ZL", ativo=True
-            )
-        assert len(_vinculo_insert_queries(ctx_buffered.captured_queries)) == 0
-        assert len(buffer) == 1
-        assert buffer[0] is buffered
+            with CaptureQueriesContext(connection) as ctx_other:
+                other_created = backends.Vinculo.objects.create(
+                    user=other_user, identificador="OUTRO-1", tipo="Aluno", campus="ZN", ativo=True
+                )
+            assert len(_vinculo_insert_queries(ctx_other.captured_queries)) == 1
+            assert other_created.pk is not None
+            assert state.buffer == []
 
-        isolated_state = contextvars.Context().run(_VINCULOS_BUFFER.get)
-        assert isolated_state is None
-    finally:
-        _VINCULOS_BUFFER.reset(token)
+            with CaptureQueriesContext(connection) as ctx_buffered:
+                buffered = backends.Vinculo.objects.create(
+                    user_id=user.pk, identificador="BUF-1", tipo="Servidor", campus="ZL", ativo=True
+                )
+            assert len(_vinculo_insert_queries(ctx_buffered.captured_queries)) == 0
+            assert len(state.buffer) == 1
+            assert state.buffer[0] is buffered
+
+            isolated_state = contextvars.Context().run(_SYNC_STATE.get)
+            assert isolated_state is None
+        finally:
+            _SYNC_STATE.reset(token)
 
 
-def test_sync_suap_profile_atomic_rollback_on_bulk_create_error(db, monkeypatch):
+def test_sync_suap_profile_survives_apps_clear_cache(db):
+    User = get_user_model()
+    user = User.objects.create_user(username="202600055", password="x")
+    items = [_build_vinculo_item(i, prefix="C") for i in range(10)]
+    raw_info = {"identificacao": user.username, "nome_usual": "Clara", "meus_vinculos": items}
+
+    apps.clear_cache()
+
+    with CaptureQueriesContext(connection) as ctx:
+        backends.sync_suap_profile(user, raw_info)
+
+    assert len(_vinculo_insert_queries(ctx.captured_queries)) == 1
+    _assert_vinculos_match(user, items)
+
+
+def test_sync_suap_profile_preserves_dados_brutos_and_perfil_on_vinculo_error(db, monkeypatch):
     User = get_user_model()
     user = User.objects.create_user(username="202600060", password="x")
+    Perfil.objects.create(user=user, nome_usual="Antigo")
     Vinculo.objects.create(user=user, identificador="OLD-1", tipo="Aluno", campus="CNAT", ativo=False)
     Vinculo.objects.create(user=user, identificador="OLD-2", tipo="Servidor", campus="ZL", ativo=True)
 
@@ -262,22 +294,27 @@ def test_sync_suap_profile_atomic_rollback_on_bulk_create_error(db, monkeypatch)
     monkeypatch.setattr(Vinculo.objects, "bulk_create", fail_bulk_create)
     raw_info = {
         "identificacao": user.username,
+        "nome_usual": "Novo Nome",
         "meus_vinculos": [_build_vinculo_item(i) for i in range(10)],
     }
 
     with pytest.raises(RuntimeError, match="erro no bulk_create"):
         backends.sync_suap_profile(user, raw_info)
 
+    user.refresh_from_db()
+    assert user.suap_raw_data.data["nome_usual"] == "Novo Nome"
+    assert user.suap_profile.nome_usual == "Novo Nome"
     assert list(user.suap_vinculos.order_by("identificador").values_list("identificador", flat=True)) == [
         "OLD-1",
         "OLD-2",
     ]
-    assert _VINCULOS_BUFFER.get() is None
+    assert _SYNC_STATE.get() is None
 
 
 def test_sync_suap_profile_atomic_rollback_on_error_after_delete(db, monkeypatch):
     User = get_user_model()
     user = User.objects.create_user(username="202600070", password="x")
+    Perfil.objects.create(user=user, nome_usual="Antigo")
     Vinculo.objects.create(user=user, identificador="OLD-1", tipo="Aluno", campus="CNAT", ativo=False)
     Vinculo.objects.create(user=user, identificador="OLD-2", tipo="Servidor", campus="ZL", ativo=True)
 
@@ -291,13 +328,62 @@ def test_sync_suap_profile_atomic_rollback_on_error_after_delete(db, monkeypatch
     monkeypatch.setattr(backends, "to_int", fail_on_boom)
     items = [_build_vinculo_item(i) for i in range(10)]
     items[3]["id"] = "BOOM"
-    raw_info = {"identificacao": user.username, "meus_vinculos": items}
+    raw_info = {"identificacao": user.username, "nome_usual": "Atualizado", "meus_vinculos": items}
 
     with pytest.raises(RuntimeError, match="erro durante criacao"):
         backends.sync_suap_profile(user, raw_info)
 
+    user.refresh_from_db()
+    assert user.suap_raw_data.data["nome_usual"] == "Atualizado"
+    assert user.suap_profile.nome_usual == "Atualizado"
     assert list(user.suap_vinculos.order_by("identificador").values_list("identificador", flat=True)) == [
         "OLD-1",
         "OLD-2",
     ]
-    assert _VINCULOS_BUFFER.get() is None
+    assert _SYNC_STATE.get() is None
+
+
+def test_sync_suap_profile_preserves_dados_brutos_on_perfil_save_error(db, monkeypatch):
+    User = get_user_model()
+    user = User.objects.create_user(username="202600080", password="x")
+    Vinculo.objects.create(user=user, identificador="OLD-1", tipo="Aluno", campus="CNAT", ativo=False)
+
+    def fail_save(self, *args, **kwargs):
+        raise RuntimeError("erro ao salvar perfil")
+
+    monkeypatch.setattr(Perfil, "save", fail_save)
+    raw_info = {
+        "identificacao": user.username,
+        "nome_usual": "Dados Persistidos",
+        "meus_vinculos": [_build_vinculo_item(i) for i in range(3)],
+    }
+
+    with pytest.raises(RuntimeError, match="erro ao salvar perfil"):
+        backends.sync_suap_profile(user, raw_info)
+
+    assert user.suap_raw_data.data["nome_usual"] == "Dados Persistidos"
+    assert list(user.suap_vinculos.values_list("identificador", flat=True)) == ["OLD-1"]
+    assert _SYNC_STATE.get() is None
+
+
+def test_vinculo_create_in_perfil_post_save_signal_is_not_buffered(db):
+    User = get_user_model()
+    user = User.objects.create_user(username="202600090", password="x")
+    other_user = User.objects.create_user(username="202600091", password="x")
+    criado_no_sinal = []
+
+    def receiver(sender, instance, **kwargs):
+        if instance.user_id == user.pk:
+            v = Vinculo.objects.create(user=other_user, identificador="SINAL-1", tipo="Aluno", campus="ZL", ativo=True)
+            criado_no_sinal.append(v)
+
+    post_save.connect(receiver, sender=Perfil)
+    try:
+        items = [_build_vinculo_item(i) for i in range(3)]
+        backends.sync_suap_profile(user, {"identificacao": user.username, "meus_vinculos": items})
+    finally:
+        post_save.disconnect(receiver, sender=Perfil)
+
+    assert len(criado_no_sinal) == 2
+    assert all(v.pk is not None and Vinculo.objects.filter(pk=v.pk).exists() for v in criado_no_sinal)
+    _assert_vinculos_match(user, items)

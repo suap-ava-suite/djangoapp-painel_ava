@@ -244,9 +244,14 @@ def requests_get(url, headers={}, encoding="utf-8", decode=True, **kwargs):
     else:
         split_url = urllib.parse.urlsplit(url)
         safe_url = f"{split_url.scheme}://{split_url.netloc}{split_url.path}"
-        # 404 do plugin é decidido pelo chamador (usuário ausente é esperado); demais status ficam em warning
-        # para não disparar evento de ruído no Sentry via LoggingIntegration (event_level=ERROR).
-        log = logger.info if response.status_code == 404 else logger.warning
+        # 404 do plugin é decidido pelo chamador (usuário ausente é esperado); 5xx ficam em warning
+        # para não gerar ruído no Sentry via LoggingIntegration (event_level=ERROR). Demais 4xx seguem em error.
+        if response.status_code == 404:
+            log = logger.info
+        elif response.status_code >= 500:
+            log = logger.warning
+        else:
+            log = logger.error
         log(f"Error fetching {safe_url}: {response.status_code} - {response.reason}")
         exc = HTTPException("%s - %s" % (response.status_code, response.reason))
         exc.status = response.status_code

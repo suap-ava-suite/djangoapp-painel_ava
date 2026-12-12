@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager
 from http.client import HTTPException
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +20,25 @@ class TransporteColetor(Transport):
 
     def capture_envelope(self, envelope):
         self.eventos.append(envelope)
+
+
+@contextmanager
+def _sentry_logging_client():
+    eventos = []
+    client = sentry_sdk.Client(
+        dsn="http://k@localhost/1",
+        integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
+        default_integrations=False,
+        auto_enabling_integrations=False,
+        transport=TransporteColetor(eventos),
+    )
+    try:
+        with sentry_sdk.new_scope() as scope:
+            scope.set_client(client)
+            yield eventos
+        client.flush()
+    finally:
+        client.close()
 
 
 def _resposta(status: int, corpo: str = "erro", reason: str = "Internal Server Error") -> MagicMock:
@@ -104,40 +124,74 @@ def test_requests_get_404_continua_logando_info():
 @pytest.mark.parametrize(
     "status, reason",
     [
+        (400, "Bad Request"),
+        (401, "Unauthorized"),
+        (403, "Forbidden"),
+    ],
+)
+def test_requests_get_4xx_nao_404_continua_logando_error(status, reason):
+    url = "https://projetos.ava.ifrn.edu.br/admin/tool/painelava/api/?get_diarios&username=x&segredo=abc"
+    with (
+        patch("painel.v1.services.requests.get", return_value=_resposta(status, "<html>erro</html>", reason)),
+        patch("painel.v1.services.logger") as log,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        requests_get(url)
+
+    exc = exc_info.value
+    assert exc.status == status
+    assert exc.reason == reason
+
+    log.error.assert_called_once()
+    mensagem = log.error.call_args.args[0]
+    assert "https://projetos.ava.ifrn.edu.br/admin/tool/painelava/api/" in mensagem
+    assert f"{status} - {reason}" in mensagem
+    assert "?" not in mensagem
+    assert "segredo" not in mensagem
+    log.warning.assert_not_called()
+    log.info.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status, reason",
+    [
         (500, "Internal Server Error"),
         (502, "Bad Gateway"),
     ],
 )
 def test_requests_get_erro_http_nao_vira_evento_pelo_logging_integration(status, reason):
-    eventos = []
-    client = sentry_sdk.Client(
-        dsn="http://k@localhost/1",
-        integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
-        transport=TransporteColetor(eventos),
-    )
-    with sentry_sdk.new_scope() as scope:
-        scope.set_client(client)
+    with _sentry_logging_client() as eventos:
         with (
             patch("painel.v1.services.requests.get", return_value=_resposta(status, "erro", reason)),
             pytest.raises(HTTPException),
         ):
             requests_get("https://projetos.ava.ifrn.edu.br/admin/tool/painelava/api/?get_diarios&username=x")
-    client.flush()
 
     assert eventos == []
+
+
+@pytest.mark.parametrize(
+    "status, reason",
+    [
+        (401, "Unauthorized"),
+        (403, "Forbidden"),
+    ],
+)
+def test_requests_get_4xx_nao_404_gera_evento_pelo_logging_integration(status, reason):
+    with _sentry_logging_client() as eventos:
+        with (
+            patch("painel.v1.services.requests.get", return_value=_resposta(status, "erro", reason)),
+            pytest.raises(HTTPException),
+        ):
+            requests_get("https://projetos.ava.ifrn.edu.br/admin/tool/painelava/api/?get_diarios&username=x")
+
+    assert len(eventos) == 1
 
 
 @pytest.mark.django_db
 def test_diagnostico_chamar_moodle_http_500_nao_envia_ao_sentry():
     ava = _ambiente_teste()
-    eventos = []
-    client = sentry_sdk.Client(
-        dsn="http://k@localhost/1",
-        integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
-        transport=TransporteColetor(eventos),
-    )
-    with sentry_sdk.new_scope() as scope:
-        scope.set_client(client)
+    with _sentry_logging_client() as eventos:
         with (
             patch(
                 "painel.v1.services.requests.get",
@@ -146,7 +200,6 @@ def test_diagnostico_chamar_moodle_http_500_nao_envia_ao_sentry():
             pytest.raises(diagnostico.MoodleIndisponivel) as exc_info,
         ):
             diagnostico._chamar_moodle(ava, "get_diagnostico_usuario", username="x")
-    client.flush()
 
     assert exc_info.value.status == diagnostico.STATUS_ERRO
     assert exc_info.value.detalhe == "HTTP 500"

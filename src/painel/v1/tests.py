@@ -159,31 +159,47 @@ def test_get_json_api_404_usuario_nao_encontrado_nao_gera_evento():
 
 
 @pytest.mark.django_db
-def test_get_json_api_404_servico_inexistente_continua_sendo_falha():
-    from painel.v1.services import MENSAGEM_FALHA_MOODLE, get_json_api
+def test_get_json_api_404_servico_inexistente_continua_sendo_falha(settings):
+    from painel.v1.services import get_json_api
 
+    settings.CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+    cache.clear()
     corpo = '{"error": {"message": "Serviço não existe", "code": 404}}'
     with (
         patch("painel.v1.services.requests.get", return_value=_resposta(404, corpo, "Not Found")),
-        patch("painel.v1.services.sentry_sdk.capture_message") as capture,
+        patch("painel.v1.services.sentry_sdk.capture_message") as capture_message,
+        patch("painel.v1.services.sentry_sdk.capture_exception") as capture_exception,
+        patch("painel.v1.services.logger") as log,
     ):
         assert get_json_api(_ambiente_teste(), "inexistente") is None
 
-    capture.assert_called_once_with(MENSAGEM_FALHA_MOODLE, level="warning")
+    log.warning.assert_called_once()
+    assert "(inexistente)" in log.warning.call_args.args[0]
+    log.error.assert_not_called()
+    capture_message.assert_not_called()
+    capture_exception.assert_not_called()
 
 
 @pytest.mark.django_db
-def test_get_json_api_resposta_nao_json_retorna_none():
+def test_get_json_api_resposta_nao_json_retorna_none(settings):
     """#96: JSONDecodeError (ValueError) não pode virar 500."""
-    from painel.v1.services import MENSAGEM_FALHA_MOODLE, get_json_api
+    from painel.v1.services import get_json_api
 
+    settings.CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+    cache.clear()
     with (
         patch("painel.v1.services.requests.get", return_value=_resposta(200, "<html>erro</html>")),
-        patch("painel.v1.services.sentry_sdk.capture_message") as capture,
+        patch("painel.v1.services.sentry_sdk.capture_message") as capture_message,
+        patch("painel.v1.services.sentry_sdk.capture_exception") as capture_exception,
+        patch("painel.v1.services.logger") as log,
     ):
         assert get_json_api(_ambiente_teste(), "enrol_course") is None
 
-    capture.assert_called_once_with(MENSAGEM_FALHA_MOODLE, level="warning")
+    log.warning.assert_called_once()
+    assert "(enrol_course)" in log.warning.call_args.args[0]
+    log.error.assert_not_called()
+    capture_message.assert_not_called()
+    capture_exception.assert_not_called()
 
 
 @pytest.mark.django_db
@@ -208,21 +224,153 @@ def test_get_json_api_refaz_uma_vez_falha_de_conexao(erro):
 
 
 @pytest.mark.django_db
-def test_get_json_api_falha_de_conexao_persistente_vai_para_uma_issue_unica_nivel_warning():
-    from painel.v1.services import MENSAGEM_FALHA_MOODLE, get_json_api
+def test_get_json_api_falha_de_conexao_persistente_loga_warning_sem_evento_no_sentry(settings):
+    from painel.v1.services import get_json_api
 
+    settings.CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+    cache.clear()
     with (
         patch("painel.v1.services.time.sleep"),
         patch("painel.v1.services.requests.get", side_effect=requests.exceptions.ConnectTimeout("t")) as get,
-        patch("painel.v1.services.sentry_sdk.capture_message") as capture,
+        patch("painel.v1.services.sentry_sdk.capture_message") as capture_message,
+        patch("painel.v1.services.sentry_sdk.capture_exception") as capture_exception,
         patch("painel.v1.services.logger") as log,
     ):
         assert get_json_api(_ambiente_teste(), "get_diarios") is None
 
     assert get.call_count == 2
-    capture.assert_called_once_with(MENSAGEM_FALHA_MOODLE, level="warning")
     log.warning.assert_called_once()
+    assert "(get_diarios)" in log.warning.call_args.args[0]
     log.error.assert_not_called()
+    capture_message.assert_not_called()
+    capture_exception.assert_not_called()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "get_kwargs",
+    [
+        {"side_effect": requests.exceptions.ConnectTimeout("connect timeout")},
+        {"side_effect": requests.exceptions.ReadTimeout("read timeout")},
+        {"side_effect": requests.exceptions.ConnectionError("Failed to resolve")},
+        {"return_value": _resposta(200, "<html>erro</html>")},
+        {"return_value": _resposta(404, '{"error": {"message": "Serviço não existe", "code": 404}}', "Not Found")},
+    ],
+    ids=[
+        "connect_timeout",
+        "read_timeout",
+        "connection_error",
+        "resposta_nao_json",
+        "404_servico_inexistente",
+    ],
+)
+def test_get_json_api_falha_moodle_nao_vira_evento_pelo_logging_integration(get_kwargs, settings):
+    """Falhas transitórias/de resposta do Moodle ficam em warning e não viram evento no Sentry."""
+    import logging
+
+    import sentry_sdk
+    from sentry_sdk.integrations.logging import LoggingIntegration
+    from sentry_sdk.transport import Transport
+
+    from painel.v1.services import get_json_api
+
+    settings.CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+    cache.clear()
+    eventos = []
+
+    class TransporteColetor(Transport):
+        def capture_envelope(self, envelope):
+            eventos.append(envelope)
+
+    ambiente = _ambiente_teste()
+    client = sentry_sdk.Client(
+        dsn="http://k@localhost/1",
+        integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
+        default_integrations=False,
+        auto_enabling_integrations=False,
+        transport=TransporteColetor(),
+    )
+    try:
+        with (
+            patch("painel.v1.services.time.sleep"),
+            patch("painel.v1.services.requests.get", **get_kwargs),
+            sentry_sdk.new_scope() as scope,
+        ):
+            scope.set_client(client)
+            assert get_json_api(ambiente, "get_diarios") is None
+        client.flush()
+    finally:
+        client.close()
+
+    assert eventos == []
+
+
+@pytest.mark.django_db
+def test_registrar_falha_moodle_envia_ao_sentry_ao_atingir_limiar_e_respeita_cooldown(settings):
+    from painel.v1.services import MENSAGEM_FALHA_MOODLE, MOODLE_FALHA_LIMIAR_SENTRY, get_json_api
+
+    settings.CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+    cache.clear()
+    ava1 = Ambiente.objects.create(
+        nome="Moodle 1", url="http://moodle-1.ifrn.edu.br", token="token1", cor_mestra="#ffffff"
+    )
+    ava2 = Ambiente.objects.create(
+        nome="Moodle 2", url="http://moodle-2.ifrn.edu.br", token="token2", cor_mestra="#000000"
+    )
+    escopo = MagicMock()
+
+    with (
+        patch("painel.v1.services.time.sleep"),
+        patch("painel.v1.services.requests.get", side_effect=requests.exceptions.ConnectTimeout("timeout")),
+        patch("painel.v1.services.sentry_sdk.capture_message") as capture_message,
+        patch("painel.v1.services.sentry_sdk.new_scope") as new_scope,
+    ):
+        new_scope.return_value.__enter__.return_value = escopo
+
+        for _ in range(MOODLE_FALHA_LIMIAR_SENTRY - 1):
+            assert get_json_api(ava1, "get_diarios", username="aluno1") is None
+        capture_message.assert_not_called()
+
+        assert get_json_api(ava1, "get_diarios", username="aluno1") is None
+        capture_message.assert_called_once_with(MENSAGEM_FALHA_MOODLE, level="warning")
+
+        assert escopo.fingerprint == ["moodle-falha-de-comunicacao"]
+        escopo.set_tag.assert_any_call("moodle_ambiente", "Moodle 1")
+        escopo.set_tag.assert_any_call("moodle_servico", "get_diarios")
+        contexto = escopo.set_context.call_args.args[1]
+        assert contexto["url"] == "http://moodle-1.ifrn.edu.br/admin/tool/painelava/api/"
+        assert "aluno1" not in contexto["url"]
+        assert contexto["falhas_na_janela"] == MOODLE_FALHA_LIMIAR_SENTRY
+
+        assert get_json_api(ava1, "get_diarios", username="aluno1") is None
+        capture_message.assert_called_once()
+
+        for _ in range(MOODLE_FALHA_LIMIAR_SENTRY):
+            assert get_json_api(ava2, "get_progresso", username="aluno2") is None
+        assert capture_message.call_count == 2
+
+        cache.delete(f"moodle:falha:sentry_cooldown:{ava1.pk}")
+        assert get_json_api(ava1, "get_diarios", username="aluno1") is None
+        assert capture_message.call_count == 3
+
+
+@pytest.mark.django_db
+def test_registrar_falha_moodle_nao_quebra_se_cache_falhar():
+    from painel.v1.services import get_json_api
+
+    ava = _ambiente_teste()
+    with (
+        patch("painel.v1.services.time.sleep"),
+        patch("painel.v1.services.requests.get", side_effect=requests.exceptions.ConnectTimeout("timeout")),
+        patch("painel.v1.services.cache.add", side_effect=RuntimeError("redis indisponível")),
+        patch("painel.v1.services.sentry_sdk.capture_message") as capture_message,
+        patch("painel.v1.services.logger") as log,
+    ):
+        assert get_json_api(ava, "get_diarios", username="aluno1") is None
+
+    capture_message.assert_not_called()
+    log.warning.assert_called_once()
+    assert "(get_diarios)" in log.warning.call_args.args[0]
 
 
 @pytest.mark.django_db

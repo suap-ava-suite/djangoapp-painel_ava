@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 
 MENSAGEM_FALHA_MOODLE = "Falha de comunicação com o Moodle"
 MOODLE_USUARIO_NAO_ENCONTRADO = "Usuário não encontrado."
+MOODLE_FALHA_JANELA_SEGUNDOS = 60
+MOODLE_FALHA_LIMIAR_SENTRY = 3
+MOODLE_FALHA_COOLDOWN_SENTRY = 600
 
 HTTP_CONNECTION_RETRIES = 1
 HTTP_RETRY_BACKOFF = 0.3
@@ -323,13 +326,57 @@ def _usuario_nao_encontrado(exc: HTTPException) -> bool:
     return mensagem == MOODLE_USUARIO_NAO_ENCONTRADO
 
 
+def _safe_url(url: str) -> str:
+    split_url = urllib.parse.urlsplit(url)
+    return f"{split_url.scheme}://{split_url.netloc}{split_url.path}"
+
+
+def _deve_notificar_falha_moodle_sentry(ava: Ambiente) -> Union[int, None]:
+    chave_ambiente = getattr(ava, "pk", None) or ava.nome
+    chave_contagem = f"moodle:falha:contagem:{chave_ambiente}"
+    chave_cooldown = f"moodle:falha:sentry_cooldown:{chave_ambiente}"
+    try:
+        if cache.add(chave_contagem, 1, timeout=MOODLE_FALHA_JANELA_SEGUNDOS):
+            contagem = 1
+        else:
+            try:
+                contagem = cache.incr(chave_contagem)
+            except ValueError:
+                cache.set(chave_contagem, 1, timeout=MOODLE_FALHA_JANELA_SEGUNDOS)
+                contagem = 1
+
+        if contagem < MOODLE_FALHA_LIMIAR_SENTRY:
+            return None
+
+        if cache.add(chave_cooldown, 1, timeout=MOODLE_FALHA_COOLDOWN_SENTRY):
+            return contagem
+        return None
+    except Exception as exc:
+        logger.debug(f"Falha ao consultar cache de alerta do Moodle '{ava.nome}': {exc}")
+        return None
+
+
 def _registrar_falha_moodle(ava: Ambiente, service: str, url: str, exc: Exception) -> None:
-    """Falha transitória/de resposta do Moodle: warning e uma única issue no Sentry (fingerprint fixo)."""
-    logger.warning(f"⚠️ Falha ao acessar o Moodle '{ava.nome}' em {url}: {type(exc).__name__}: {exc}")
+    """Falha transitória/de resposta do Moodle: loga warning e alerta no Sentry por limiar com cooldown."""
+    safe_url = _safe_url(url)
+    logger.warning(f"⚠️ Falha ao acessar o Moodle '{ava.nome}' ({service}) em {safe_url}: {type(exc).__name__}: {exc}")
+    falhas_na_janela = _deve_notificar_falha_moodle_sentry(ava)
+    if falhas_na_janela is None:
+        return
+
     with sentry_sdk.new_scope() as scope:
         scope.fingerprint = ["moodle-falha-de-comunicacao"]
+        scope.set_tag("moodle_ambiente", ava.nome)
+        scope.set_tag("moodle_servico", service)
         scope.set_context(
-            "moodle", {"ambiente": ava.nome, "servico": service, "url": url, "erro": f"{type(exc).__name__}: {exc}"}
+            "moodle",
+            {
+                "ambiente": ava.nome,
+                "servico": service,
+                "url": safe_url,
+                "erro": f"{type(exc).__name__}: {exc}",
+                "falhas_na_janela": falhas_na_janela,
+            },
         )
         sentry_sdk.capture_message(MENSAGEM_FALHA_MOODLE, level="warning")
 

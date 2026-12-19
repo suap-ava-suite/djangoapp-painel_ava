@@ -6,7 +6,17 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const JS_DIR = path.join(__dirname, '..', '..', 'theme_ifrn25', 'static', 'theme', 'ifrn25', 'js');
-const { classificarFalha, mensagemParaUsuario, comCodigo, buscarComRetry, mostrarAviso, mostrarDialogo } = require(path.join(JS_DIR, 'erros-rede.js'));
+const {
+    classificarFalha,
+    mensagemParaUsuario,
+    comCodigo,
+    buscarComRetry,
+    mostrarAviso,
+    fecharAviso,
+    mostrarDialogo,
+    mensagemAmbientesIndisponiveis,
+    CHAVE_AMBIENTES_INDISPONIVEIS,
+} = require(path.join(JS_DIR, 'erros-rede.js'));
 
 const ambiente = (extra = {}) => ({
     navigator: { onLine: true },
@@ -204,6 +214,32 @@ test('mostrarAviso substitui o aviso anterior', () => {
     mostrarAviso('dois', { doc });
     assert.equal(elementos[0].removido, true);
     assert.equal(elementos[1].removido, false);
+});
+
+test('fecharAviso remove o aviso exibido', () => {
+    const { doc, elementos } = criarDoc();
+    mostrarAviso('um', { doc });
+    fecharAviso({ doc });
+    assert.equal(elementos[0].removido, true);
+});
+
+test('fecharAviso sem aviso na tela não falha', () => {
+    const { doc } = criarDoc();
+    assert.doesNotThrow(() => fecharAviso({ doc }));
+});
+
+test('mensagemAmbientesIndisponiveis lista os ambientes que não responderam', () => {
+    const texto = mensagemAmbientesIndisponiveis([{ id: 4, titulo: 'projetos' }, { id: 5, titulo: 'presencial' }]);
+    assert.equal(texto, 'Não foi possível carregar os cursos de: projetos, presencial. Os demais ambientes estão exibidos.');
+});
+
+test('mensagemAmbientesIndisponiveis sem ambientes indisponíveis é vazia', () => {
+    assert.equal(mensagemAmbientesIndisponiveis([]), '');
+    assert.equal(mensagemAmbientesIndisponiveis(undefined), '');
+});
+
+test('chave dos ambientes indisponíveis é a mesma da API', () => {
+    assert.equal(CHAVE_AMBIENTES_INDISPONIVEIS, 'ambientes_indisponiveis');
 });
 
 // DOM mínimo do diálogo (aviso-modal.html), localizado por id.

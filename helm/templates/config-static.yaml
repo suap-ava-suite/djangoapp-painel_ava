@@ -64,9 +64,13 @@ data:
   # ======================
   # Gunicorn
   # ======================
-  GUNICORN_TIMEOUT: "30"
-  GUNICORN_NUM_WORKERS: "5"
-  GUNICORN_LOG_LEVEL: "debug"
+  # Nomes lidos por src/gunicorn.conf.py (os antigos GUNICORN_* eram ignorados)
+  WORKER_TIMEOUT: "30"
+  WEB_CONCURRENCY: "5"
+  WORKER_THREADS: "4"
+  WORKER_LOG_LEVEL: "debug"
+  # Prazo total das consultas aos Moodles; abaixo do WORKER_TIMEOUT
+  DJANGO_MOODLE_BATCH_DEADLINE: "12"
   HOSTNAME: "web1"
 
   # ======================

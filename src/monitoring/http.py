@@ -206,6 +206,10 @@ class MoodleBatch:
         with self.lock:
             self.failed[ambiente.pk] = True
 
+    def failed_pks(self):
+        with self.lock:
+            return {pk for pk, failed in self.failed.items() if failed}
+
     def observe(self, operation):
         failures = sum(self.failed.values())
         if not self.failed:

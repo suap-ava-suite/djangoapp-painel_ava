@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 MENSAGEM_FALHA_MOODLE = "Falha de comunicação com o Moodle"
 MOODLE_USUARIO_NAO_ENCONTRADO = "Usuário não encontrado."
+MENSAGEM_PRAZO_MOODLE = "Moodle não respondeu dentro do prazo"
 
 HTTP_CONNECTION_RETRIES = 1
 HTTP_RETRY_BACKOFF = 0.3
@@ -334,6 +335,58 @@ def _registrar_falha_moodle(ava: Ambiente, service: str, url: str, exc: Exceptio
         sentry_sdk.capture_message(MENSAGEM_FALHA_MOODLE, level="warning")
 
 
+def _consultar_ambientes(funcao, lista_params: list, batch: MoodleBatch, servico: str) -> list:
+    """Roda `funcao(params)` para cada ambiente em paralelo, com prazo total de MOODLE_BATCH_DEADLINE segundos.
+
+    O timeout HTTP vale por operação de socket, não para a chamada inteira: um Moodle lento pode segurar a
+    requisição até o Gunicorn matar o worker. Com o prazo, quem não responde a tempo vira falha do ambiente
+    (resultado None) e a resposta segue com os demais. As threads atrasadas são abandonadas: terminam sozinhas
+    e, por isso, `funcao` deve devolver o resultado em vez de alterar estruturas compartilhadas.
+    """
+    # Uma thread por ambiente (são poucos): nenhum fica na fila atrás de Moodles travados e o prazo vale
+    # igualmente para todos
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(lista_params)))
+    try:
+        futuros = [executor.submit(funcao, params) for params in lista_params]
+        concurrent.futures.wait(futuros, timeout=settings.MOODLE_BATCH_DEADLINE)
+    finally:
+        # Não espera as atrasadas
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    resultados = []
+    for params, futuro in zip(lista_params, futuros):
+        if futuro.done() and not futuro.cancelled() and futuro.exception() is None:
+            resultados.append(futuro.result())
+            continue
+
+        ava = params["ambiente"]
+        batch.fail(ava)
+        resultados.append(None)
+        if futuro.done() and not futuro.cancelled():
+            logger.error(f"Erro em {servico} ({ava.nome}): {futuro.exception()}")
+            sentry_sdk.capture_exception(futuro.exception())
+            continue
+
+        logger.warning(
+            f"⚠️ Moodle '{ava.nome}' não respondeu {servico} em {settings.MOODLE_BATCH_DEADLINE}s; "
+            "seguindo com os demais ambientes"
+        )
+        with sentry_sdk.new_scope() as scope:
+            scope.fingerprint = ["moodle-prazo-esgotado", servico]
+            scope.set_context(
+                "moodle", {"ambiente": ava.nome, "servico": servico, "prazo_s": settings.MOODLE_BATCH_DEADLINE}
+            )
+            sentry_sdk.capture_message(MENSAGEM_PRAZO_MOODLE, level="warning")
+
+    return resultados
+
+
+def _ambientes_indisponiveis(ambientes: list, batch: MoodleBatch) -> list:
+    """Ambientes que falharam ou não responderam a tempo, para a página avisar que a lista está incompleta."""
+    falhas = batch.failed_pks()
+    return [{"id": ava.pk, "titulo": ava.nome} for ava in ambientes if ava.pk in falhas]
+
+
 def get_diarios(
     username: str,
     semestre: str = None,
@@ -537,11 +590,11 @@ def get_diarios(
         for ava in ambientes
     ]
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-        respostas = list(executor.map(_buscar_diarios, requests))
+    respostas = _consultar_ambientes(_buscar_diarios, requests, batch, "get_diarios")
 
     for params, resposta in zip(requests, respostas):
-        _mesclar_diarios(params, resposta)
+        if resposta is not None:
+            _mesclar_diarios(params, resposta)
 
     results["semestres"] = [{"id": "", "label": "Semestres... "}] + deduplicate_and_sort(
         results["semestres"], reverse=True
@@ -617,6 +670,7 @@ def get_diarios(
         )
     ]
 
+    results["ambientes_indisponiveis"] = _ambientes_indisponiveis(ambientes, batch)
     batch.observe("get_diarios")
     return results
 
@@ -643,17 +697,13 @@ def set_user_preference(username: str, ava: str, name: str, value: str) -> dict:
 
 
 def get_progresso(username: str, ambiente: str = None, cursos: str = None) -> dict:
-    import threading
-
-    lock = threading.Lock()
-
     has_ambiente = ambiente != "" and ambiente is not None and f"{ambiente}".isnumeric()
     ambientes = [ava for ava in Ambiente.cached() if (has_ambiente and int(ambiente) == ava.id) or not has_ambiente]
 
     batch = MoodleBatch(ambientes)
-    results = []
 
-    def _get_progresso_moodle(params: dict):
+    def _get_progresso_moodle(params: dict) -> list:
+        """Roda nas threads do pool: devolve os itens em vez de alterar a resposta (ver _consultar_ambientes)."""
         ava = params["ambiente"]
         querystrings = {"username": params["username"]}
         if params.get("cursos"):
@@ -662,31 +712,22 @@ def get_progresso(username: str, ambiente: str = None, cursos: str = None) -> di
         try:
             with batch.track(ava):
                 data = get_json_api(ava, "get_progresso", **querystrings) or []
-            if data:
-                for item in data:
-                    item["ambiente_id"] = ava.id
-
-                with lock:
-                    params["results"].extend(data)
+            for item in data:
+                item["ambiente_id"] = ava.id
+            return data
         except Exception as e:
             batch.fail(ava)
             logger.error(f"Erro em get_progresso ({ava.nome}): {e}")
+            return []
         finally:
             # Rede de segurança: nunca deixar conexão aberta numa thread auxiliar
             connections.close_all()
 
-    requests_args = [
-        {
-            "ambiente": ava,
-            "username": username.lower(),
-            "cursos": cursos,
-            "results": results,
-        }
-        for ava in ambientes
-    ]
+    requests_args = [{"ambiente": ava, "username": username.lower(), "cursos": cursos} for ava in ambientes]
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-        executor.map(_get_progresso_moodle, requests_args)
+    results = []
+    for data in _consultar_ambientes(_get_progresso_moodle, requests_args, batch, "get_progresso"):
+        results.extend(data or [])
 
     batch.observe("get_progresso")
-    return {"progresso": results}
+    return {"progresso": results, "ambientes_indisponiveis": _ambientes_indisponiveis(ambientes, batch)}

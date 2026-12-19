@@ -163,6 +163,20 @@
         return caixa;
     }
 
+    function fecharAviso({ doc = raiz.document } = {}) {
+        doc?.getElementById('aviso-rede')?.remove();
+    }
+
+    // Resposta parcial de /api/v1/diarios/ e /progresso/: ambientes Moodle que falharam ou não responderam
+    // a tempo. É metadado da resposta, não uma lista de cursos.
+    const CHAVE_AMBIENTES_INDISPONIVEIS = 'ambientes_indisponiveis';
+
+    function mensagemAmbientesIndisponiveis(ambientes) {
+        if (!Array.isArray(ambientes) || ambientes.length === 0) return '';
+        const nomes = ambientes.map((a) => a.titulo).join(', ');
+        return `Não foi possível carregar os cursos de: ${nomes}. Os demais ambientes estão exibidos.`;
+    }
+
     // Diálogo modal (substitui o `alert` nativo, que bloqueia a página e não tem design).
     // Usa o markup de `modals/aviso-modal.html`; sem ele, recorre ao `alert`.
     // Fecha com o botão, Esc ou clique fora. Devolve uma Promise resolvida ao fechar.
@@ -217,7 +231,18 @@
         });
     }
 
-    const api = { classificarFalha, mensagemParaUsuario, comCodigo, buscarComRetry, mostrarAviso, mostrarDialogo, DESCARTAVEIS };
+    const api = {
+        classificarFalha,
+        mensagemParaUsuario,
+        comCodigo,
+        buscarComRetry,
+        mostrarAviso,
+        fecharAviso,
+        mostrarDialogo,
+        mensagemAmbientesIndisponiveis,
+        CHAVE_AMBIENTES_INDISPONIVEIS,
+        DESCARTAVEIS,
+    };
     raiz.ErrosRede = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);
